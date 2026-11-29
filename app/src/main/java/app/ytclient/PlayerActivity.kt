@@ -22,10 +22,13 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.util.Rational
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.widget.FrameLayout
+import android.widget.TextView
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -173,6 +176,27 @@ import java.io.ByteArrayInputStream
  * rate, which the report-based confirmation loop cannot see. After
  * such an episode (rateToggleNeeded), the next playing state forces
  * re-application by toggling the rate through 1.0 to the target.
+ *
+ * v0.1.25: the lone-player bug returned in a stronger form (on-device
+ * dumpsys + logcat, 2026-11-29). Two lone PlayerActivity tasks were
+ * alive with NO MainActivity task at all: excludeFromRecents hides a
+ * task from Recents but never removes it, so each PiP episode's task
+ * survived invisibly and unswipably, and a launcher tap was absorbed
+ * by a leftover player task (START MainActivity displayed the player
+ * instead) — the app "opened into a playing video". Back then raced
+ * between auto-enter PiP and the callback branches, so it sometimes
+ * closed and sometimes windowed. And the rate desync recurred on a
+ * plain task restore: reports said 1.5 while position advanced at
+ * 1.00x, and the v0.1.24 toggle never fired because this hidden
+ * episode produced neither a background pause report nor a locked
+ * resume. Fixes: (A) onStop finishes the activity whenever it is not
+ * in PiP and the screen is on — the player never resides in the
+ * background outside PiP, so no zombie task can form; (B) the Back
+ * callback checks the task-root case BEFORE the PiP branch; (C) any
+ * stop now marks the rate toggle as needed on the next resume, not
+ * only lock/background-pause episodes; (D) an explicit on-screen
+ * "← フィード" button always routes to the feed, so reaching the
+ * feed never depends on Back behaviour at all (Yosuke's request).
  */
 class PlayerActivity : AppCompatActivity() {
     private var webView: WebView? = null
@@ -241,6 +265,16 @@ class PlayerActivity : AppCompatActivity() {
      *  re-apply the rate by toggling through 1.0 (v0.1.24). */
     @Volatile private var rateToggleNeeded = false
 
+    /** True when onStop has fired since the last onResume: the page
+     *  went through a hidden episode, after which the player's rate
+     *  reports cannot be trusted (see the v0.1.25 note above). Set in
+     *  onStop, consumed in onResume by arming [rateToggleNeeded]. */
+    @Volatile private var stoppedSinceResume = false
+
+    /** The explicit "back to the feed" overlay button (v0.1.25, D).
+     *  Hidden while in PiP. */
+    private var feedButton: TextView? = null
+
     /** Last position / duration (seconds) the player reported through
      * the probe, and the last position actually persisted. */
     @Volatile private var lastPosSec = 0.0
@@ -306,6 +340,31 @@ class PlayerActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         ).apply { topMargin = statusBarPad })
+        // Explicit escape hatch to the feed (v0.1.25, D): a native
+        // overlay button that always routes to MainActivity, whatever
+        // state the player or its task is in. Reaching the feed must
+        // not depend on the system Back behaviour, which races with
+        // PiP auto-enter. Sits below the status bar, clear of the
+        // embed's own top controls; hidden in PiP.
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        val feedBtn = TextView(this).apply {
+            text = "← フィード"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = Ui.rounded(0xCC22222A.toInt(), 20, this@PlayerActivity)
+            setOnClickListener { goToFeed("button") }
+        }
+        container.addView(feedBtn, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            topMargin = statusBarPad + dp(8)
+            leftMargin = dp(12)
+        })
+        feedButton = feedBtn
         setContentView(container)
 
         val filter = IntentFilter().apply {
@@ -320,19 +379,24 @@ class PlayerActivity : AppCompatActivity() {
         pipReceiverRegistered = true
         setPictureInPictureParams(buildPipParams())
 
-        // Back while playing: enter PiP over the Detail screen instead
-        // of finishing the player (v0.1.15). The activity is resumed and
-        // in the foreground here, so the manual enter call does not race
-        // a transition the way the Home path did. Back while paused or
-        // ended keeps the plain finish — with one exception (v0.1.17):
-        // when this activity is the root of its task there is nothing
-        // beneath it to go back to. That happens when a player task is
-        // restored on its own after the app was closed (the PiP
-        // transition had split the player into its own task), and
-        // finishing there exits the app with no way back to the feed.
-        // Route to the feed explicitly instead.
+        // Back handling. The task-root case is judged FIRST
+        // (v0.1.25, B): when this activity is the root of its task
+        // there is nothing beneath it, and Back must route to the
+        // feed — in v0.1.24 the playing check came first, so a
+        // restored lone player (autoplay makes it "playing") was
+        // swallowed by the PiP branch and the feed route never ran.
+        // Below a Detail screen, Back while playing enters PiP over
+        // it instead of finishing (v0.1.15); the activity is resumed
+        // and in the foreground here, so the manual enter call does
+        // not race a transition the way the Home path did. Back while
+        // paused or ended keeps the plain finish.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (isTaskRoot) {
+                    Log.d(PROBE_TAG, "back at task root: routing to feed")
+                    goToFeed("back-task-root")
+                    return
+                }
                 if (videoId.isNotBlank() && isPlaying()) {
                     val entered = try {
                         enterPictureInPictureMode(buildPipParams())
@@ -342,15 +406,6 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     Log.d(PROBE_TAG, "back -> pip: $entered")
                     if (entered) return
-                }
-                if (isTaskRoot) {
-                    Log.d(PROBE_TAG, "back at task root: routing to feed")
-                    startActivity(Intent(this@PlayerActivity, MainActivity::class.java).apply {
-                        addFlags(
-                            Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        )
-                    })
                 }
                 finish()
             }
@@ -367,6 +422,21 @@ class PlayerActivity : AppCompatActivity() {
                 null,
             )
         }
+    }
+
+    /** The one route back to the feed: bring MainActivity forward
+     *  (creating its task if none exists) and finish the player.
+     *  Used by the explicit feed button and by the Back callback's
+     *  task-root branch, so every escape path behaves identically. */
+    private fun goToFeed(source: String) {
+        Log.d(PROBE_TAG, "go to feed ($source)")
+        startActivity(Intent(this, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+        })
+        finish()
     }
 
     /**
@@ -512,6 +582,27 @@ class PlayerActivity : AppCompatActivity() {
         Log.d(PROBE_TAG, "reapply playbackRate $rate ($reason, target armed)")
     }
 
+    /** Consumes [rateToggleNeeded]: force the media element to
+     *  re-apply the rate by toggling through 1.0. After a hidden-page
+     *  episode the player reports the target while playing at 1.0,
+     *  and re-sending the same value is a no-op in its settings
+     *  state, so the value has to actually change twice. Called from
+     *  the playing-state handler, and from onResume (delayed) when
+     *  playback simply continued across the stop and no fresh
+     *  playing-state event arrives to consume the flag. */
+    private fun consumeRateToggle() {
+        if (!rateToggleNeeded) return
+        rateToggleNeeded = false
+        val target = rateTarget ?: userRate
+        if (target != null && target != 1.0) {
+            Log.d(PROBE_TAG, "rate toggle: 1.0 -> $target (post-background)")
+            sendPlayerCommand("setPlaybackRate", "1.0")
+            posHandler.postDelayed({
+                sendPlayerCommand("setPlaybackRate", target.toString())
+            }, 400)
+        }
+    }
+
     /** A playback rate reported by the player. Only foreground reports
      *  count at all; background reports (above all the spurious reset
      *  to 1x) must not clobber [userRate].
@@ -600,22 +691,7 @@ class PlayerActivity : AppCompatActivity() {
         if (state == 1) {
             desiredPlaying = true
             autoResumeAttempts = 0
-            if (rateToggleNeeded) {
-                rateToggleNeeded = false
-                val target = rateTarget ?: userRate
-                if (target != null && target != 1.0) {
-                    // Force the media element to re-apply the rate:
-                    // after a hidden-page episode it reports the target
-                    // while playing at 1.0, and re-sending the same
-                    // value is a no-op in its settings state. Toggle
-                    // through 1.0 so the value actually changes twice.
-                    Log.d(PROBE_TAG, "rate toggle: 1.0 -> $target (post-background)")
-                    sendPlayerCommand("setPlaybackRate", "1.0")
-                    posHandler.postDelayed({
-                        sendPlayerCommand("setPlaybackRate", target.toString())
-                    }, 400)
-                }
-            }
+            consumeRateToggle()
         }
         if (state == 1 && !startedOnce) {
             startedOnce = true
@@ -794,6 +870,9 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         Log.d(PROBE_TAG, "pip mode changed: $isInPictureInPictureMode")
+        // The feed button is a full-screen affordance; the small PiP
+        // window has no room for it and no use for it.
+        feedButton?.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
         // The small window has no status bar to clear: drop the inset.
         webView?.let { wv ->
             val lp = wv.layoutParams as? FrameLayout.LayoutParams
@@ -848,10 +927,42 @@ class PlayerActivity : AppCompatActivity() {
         webView?.onResume()
         posHandler.removeCallbacks(posPoller)
         posHandler.postDelayed(posPoller, 5000)
+        // Any stop is a hidden episode after which the player's rate
+        // reports cannot be trusted (v0.1.25, C): arm the toggle.
+        // The v0.1.24 triggers (background pause report, locked arm)
+        // missed the plain task-restore episode measured on
+        // 2026-11-29, where the player was silently stopped and its
+        // reports stayed at 1.5 while the media played at 1.0x.
+        if (stoppedSinceResume) {
+            stoppedSinceResume = false
+            rateToggleNeeded = true
+            // If playback simply continued, no fresh playing-state
+            // event may arrive to consume the flag; consume it here
+            // once the WebView has had a moment to settle.
+            posHandler.postDelayed({ consumeRateToggle() }, 600)
+        }
         if (hasResumedOnce) {
             armRateTarget("resume")
         } else {
             hasResumedOnce = true
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        stoppedSinceResume = true
+        // Never reside in the background outside PiP (v0.1.25, A).
+        // A stopped-but-alive player in its own task is exactly the
+        // zombie that later absorbs launcher taps (2026-11-29
+        // dumpsys: two lone player tasks, no feed task). Lock
+        // episodes are exempt — the screen-off keep-playing and the
+        // auto-resume on unlock depend on surviving them — as are
+        // PiP (the activity stays started there; dismissal reaches
+        // this method with PiP already off) and configuration
+        // changes.
+        if (!isInPictureInPictureMode && !isChangingConfigurations && !screenOffOrLocked()) {
+            Log.d(PROBE_TAG, "onStop: finishing (no background residency outside PiP)")
+            finish()
         }
     }
 
