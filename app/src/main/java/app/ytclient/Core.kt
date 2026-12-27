@@ -443,6 +443,52 @@ fun relTimeLabel(atMillis: Long, now: Long = System.currentTimeMillis()): String
     }
 }
 
+/** Approximate age in days from a published label: Japanese relative
+ * text ("23 時間前", "6 日前", "3 週間前", "1 か月前", "1 年前"),
+ * English relative text ("3 weeks ago", "Streamed 2 days ago"), the
+ * app's own relTimeLabel output, or an ISO date. Months count as 30
+ * days and years as 365, matching the granularity of the label
+ * itself ("1 年前" is kept by a 1-year filter). Null when the label
+ * carries no usable age (live, premiere, missing) — callers keep
+ * such items rather than dropping them. */
+fun publishedAgeDays(text: String?, now: Long = System.currentTimeMillis()): Int? {
+    if (text.isNullOrBlank()) return null
+    val t = text.trim()
+    if (t.contains("たった今") || t.contains("just now", ignoreCase = true)) return 0
+    Regex("""(\d+)\s*(秒|分|時間|日|週間|か月|ヶ月|カ月|年)前""").find(t)?.let { m ->
+        val n = m.groupValues[1].toIntOrNull() ?: return null
+        return when (m.groupValues[2]) {
+            "秒", "分", "時間" -> 0
+            "日" -> n
+            "週間" -> n * 7
+            "年" -> n * 365
+            else -> n * 30 // か月 / ヶ月 / カ月
+        }
+    }
+    Regex("""(\d+)\s*(second|minute|hour|day|week|month|year)s?\s+ago""", RegexOption.IGNORE_CASE)
+        .find(t)?.let { m ->
+            val n = m.groupValues[1].toIntOrNull() ?: return null
+            return when (m.groupValues[2].lowercase()) {
+                "second", "minute", "hour" -> 0
+                "day" -> n
+                "week" -> n * 7
+                "month" -> n * 30
+                else -> n * 365 // year
+            }
+        }
+    Regex("""(\d{4})-(\d{2})-(\d{2})""").find(t)?.let { m ->
+        return try {
+            val date = java.time.LocalDate.of(
+                m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt()
+            )
+            val today = java.time.Instant.ofEpochMilli(now)
+                .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+            maxOf(0L, java.time.temporal.ChronoUnit.DAYS.between(date, today)).toInt()
+        } catch (e: Exception) { null }
+    }
+    return null
+}
+
 /** View count in the row format: 1097回 under 10k, else 6.0万回. */
 fun formatViews(n: Long): String =
     if (n < 10000) "${n}回"

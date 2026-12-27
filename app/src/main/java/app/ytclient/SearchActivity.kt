@@ -29,7 +29,15 @@ import org.json.JSONObject
  *    region (gl) / language (hl) pair.
  * 3. On-device filters — applied to fetched items in this activity:
  *    exclude keywords, exclude channels, duration range, minimum
- *    view count. Pages that filter down to almost nothing trigger an
+ *    view count, and published age. The age filter exists because
+ *    YouTube's own date constraint (layer 2 upload chips, and the
+ *    after: operator alike) regenerates the candidate set and drops
+ *    semantic-expansion matches, filling with unrelated popular
+ *    videos (measured 2026-12-27: 焦がしごぼう 豚汁 loses its
+ *    unconstrained rank-1 video under 今年 and after: both).
+ *    Fetching unconstrained and filtering by age here keeps those
+ *    matches, so the two date mechanisms are mutually exclusive in
+ *    the UI. Pages that filter down to almost nothing trigger an
  *    automatic refill from the next page (bounded rounds).
  *
  * Conditions persist across searches (Prefs.searchConditions).
@@ -58,6 +66,9 @@ class SearchActivity : AppCompatActivity() {
         var odMinDur: String = "",
         var odMaxDur: String = "",
         var odMinViewsMan: String = "",
+        /** On-device published-age limit in days; 0 = off. Mutually
+         * exclusive with the server-side [upload] filter. */
+        var odMaxAgeDays: Int = 0,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("sort", sort).put("upload", upload).put("duration", duration)
@@ -68,11 +79,13 @@ class SearchActivity : AppCompatActivity() {
             .put("odExcludeKw", odExcludeKw).put("odExcludeCh", odExcludeCh)
             .put("odMinDur", odMinDur).put("odMaxDur", odMaxDur)
             .put("odMinViewsMan", odMinViewsMan)
+            .put("odMaxAgeDays", odMaxAgeDays)
 
         /** True when any on-device filter is set (they cost refills). */
         fun hasOnDevice(): Boolean =
             odExcludeKw.isNotBlank() || odExcludeCh.isNotBlank() ||
-                odMinDur.isNotBlank() || odMaxDur.isNotBlank() || odMinViewsMan.isNotBlank()
+                odMinDur.isNotBlank() || odMaxDur.isNotBlank() || odMinViewsMan.isNotBlank() ||
+                odMaxAgeDays > 0
 
         /** Short labels of the non-default conditions, for the
          * summary line above the results. */
@@ -111,6 +124,11 @@ class SearchActivity : AppCompatActivity() {
                 out += "長さ:${odMinDur.ifBlank { "0" }}〜${odMaxDur.ifBlank { "∞" }}分"
             }
             if (odMinViewsMan.isNotBlank()) out += "${odMinViewsMan}万回以上"
+            if (odMaxAgeDays > 0) {
+                val label = AGES.firstOrNull { it.second == odMaxAgeDays }?.first
+                    ?: "${odMaxAgeDays}日以内"
+                out += "投稿:${label}（端末）"
+            }
             return out
         }
 
@@ -135,6 +153,7 @@ class SearchActivity : AppCompatActivity() {
                     odMinDur = o.optString("odMinDur", ""),
                     odMaxDur = o.optString("odMaxDur", ""),
                     odMinViewsMan = o.optString("odMinViewsMan", ""),
+                    odMaxAgeDays = o.optInt("odMaxAgeDays", 0),
                 )
             }
         }
@@ -149,6 +168,7 @@ class SearchActivity : AppCompatActivity() {
     private lateinit var panel: LinearLayout
     private lateinit var durationRow: LinearLayout
     private lateinit var featureRow: LinearLayout
+    private lateinit var ageRow: LinearLayout
     private lateinit var regionRow: LinearLayout
     private lateinit var languageRow: LinearLayout
     private lateinit var detailToggle: TextView
@@ -316,7 +336,12 @@ class SearchActivity : AppCompatActivity() {
         uploadRow.removeAllViews()
         for ((label, v) in UPLOADS) {
             addChip(uploadRow, label, cond.upload == v) {
-                cond.upload = v; persist(); rebuildChipRows(); updateSummary(); runSearch()
+                cond.upload = v
+                // Server-side and on-device date filters are two ways
+                // to do the same thing with opposite failure modes;
+                // picking one clears the other.
+                if (v > 0) cond.odMaxAgeDays = 0
+                persist(); rebuildChipRows(); rebuildPanelChips(); updateSummary(); runSearch()
             }
         }
     }
@@ -373,7 +398,6 @@ class SearchActivity : AppCompatActivity() {
             isHorizontalScrollBarEnabled = false
             addView(languageRow)
         })
-        rebuildPanelChips()
 
         p.addView(panelLabel("検索演算子（タイトル指定・フレーズ・年）"))
         fIntitle = field("タイトルに含む語", cond.opIntitle)
@@ -384,9 +408,15 @@ class SearchActivity : AppCompatActivity() {
         p.addView(fieldRow(fAfter!!, fBefore!!).apply { setPadding(dp(16), dp(8), dp(8), 0) })
 
         p.addView(panelLabel("オンデバイス絞り込み（取得後に適用）"))
+        p.addView(panelLabel("投稿時期（端末側で判定・YouTube側の期間指定とは排他）"))
+        ageRow = panelChipRow()
+        p.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(ageRow)
+        })
         fExKw = field("除外キーワード", cond.odExcludeKw)
         fExCh = field("除外チャンネル", cond.odExcludeCh)
-        p.addView(fieldRow(fExKw!!, fExCh!!))
+        p.addView(fieldRow(fExKw!!, fExCh!!).apply { setPadding(dp(16), dp(10), dp(8), 0) })
         fMinDur = field("最短（分）", cond.odMinDur, numeric = true)
         fMaxDur = field("最長（分）", cond.odMaxDur, numeric = true)
         fMinViews = field("最低再生回数（万回）", cond.odMinViewsMan, numeric = true)
@@ -430,6 +460,7 @@ class SearchActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(10) })
         p.addView(buttons)
+        rebuildPanelChips()
         return p
     }
 
@@ -458,6 +489,14 @@ class SearchActivity : AppCompatActivity() {
         for ((label, v) in LANGUAGES) {
             addChip(languageRow, label, cond.hl == v) {
                 cond.hl = v; rebuildPanelChips()
+            }
+        }
+        ageRow.removeAllViews()
+        for ((label, v) in AGES) {
+            addChip(ageRow, label, cond.odMaxAgeDays == v) {
+                cond.odMaxAgeDays = v
+                if (v > 0) cond.upload = 0
+                rebuildPanelChips(); rebuildChipRows()
             }
         }
     }
@@ -584,7 +623,14 @@ class SearchActivity : AppCompatActivity() {
      * (bounded, so a pathological filter cannot drain the API). */
     private fun afterPage(addedVisible: Int) {
         val cont = continuation
-        if (cond.hasOnDevice() && adapter.itemCount < 10 && cont != null && refillRounds < 3) {
+        // Age filtering an unconstrained relevance list can need
+        // several pages before enough recent items accumulate, and a
+        // page that adds nothing visible must not dead-end scrolling
+        // (no scroll movement means no further load trigger).
+        val maxRefill = if (cond.odMaxAgeDays > 0) 6 else 3
+        if (cond.hasOnDevice() && cont != null && refillRounds < maxRefill &&
+            (adapter.itemCount < 10 || addedVisible == 0)
+        ) {
             refillRounds++
             status.text = "条件で絞り込み中…"
             loadNext(cont)
@@ -642,6 +688,12 @@ class SearchActivity : AppCompatActivity() {
                     if (n != null && n < minViews) return@filter false
                 }
             }
+            if (cond.odMaxAgeDays > 0) {
+                // Unparseable ages (live, premiere, missing) are kept,
+                // same policy as duration and view count above.
+                val age = publishedAgeDays(v.published)
+                if (age != null && age > cond.odMaxAgeDays) return@filter false
+            }
             true
         }
     }
@@ -653,6 +705,13 @@ class SearchActivity : AppCompatActivity() {
             "今週" to 3, "今月" to 4, "今年" to 5,
         )
         val DURATIONS = listOf("すべて" to 0, "3分未満" to 4, "3〜20分" to 5, "20分以上" to 2)
+        /** On-device published-age limits in days. Boundaries are
+         * generous by a day (31/92/366) because the published label
+         * is approximate: "1 か月前" parses to 30, "1 年前" to 365. */
+        val AGES = listOf(
+            "すべて" to 0, "24時間以内" to 1, "1週間以内" to 7,
+            "1か月以内" to 31, "3か月以内" to 92, "1年以内" to 366,
+        )
         val FEATURES = listOf("ライブ" to 8, "HD" to 4, "4K" to 14, "字幕" to 5)
         val REGIONS = listOf(
             "日本" to "JP", "アメリカ" to "US", "イギリス" to "GB", "韓国" to "KR",
